@@ -35,6 +35,8 @@ VALIDATION_RE = re.compile(
     r'Validation:\s+(?P<bad>\d+)\s+chunks failed to read of\s+(?P<total>\d+)(?:\s+total)?'
     r'\s+in file\s+"(?P<path>[^"]+)"\s+\(Device Corrupt\)'
 )
+FULL_SCAN_RE = re.compile(r'Validation:\s+full scan in\s+"(?P<root>[^"]+)"')
+WORKSHOP_RE = re.compile(r'[\\/]workshop[\\/]content[\\/](?P<app>\d+)[\\/]?$', re.IGNORECASE)
 QUEUE_RE = re.compile(r'AppID\s+(?P<app>\d+)\s+(?:state changed\s*:.*Update Queued|scheduler update\s*:)')
 TS_RE = re.compile(r'^\[(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]')
 ACF_NAME_RE = re.compile(r'"name"\s+"(?P<name>[^"]+)"')
@@ -117,6 +119,7 @@ class Failure:
     depot: str
     chunk: str
     path: str
+    item: str = ""   # Workshop item (mod) id, empty for game files
 
     @property
     def key(self) -> tuple[str, str, str, str]:
@@ -129,7 +132,7 @@ class Validation:
     ts: datetime | None
     bad: int
     total: int
-    path: str # relative to the game folder
+    path: str # relative to the scanned folder (game folder or workshop/content/<app>)
 
 
 @dataclass
@@ -310,6 +313,7 @@ def read_log(path: Path) -> LogData:
     failures: list[Failure] = []
     validations: list[Validation] = []
     queues: list[tuple[int, str]] = []
+    pending: list[Validation] = []  # validations waiting for their "full scan in" line
     marks: set[int] = set()
     done = 0
 
@@ -323,20 +327,42 @@ def read_log(path: Path) -> LogData:
                     failures.append(Failure(i + 1, parse_ts(line), m["app"], m["depot"], m["chunk"], m["path"]))
                     hit = True
                 elif m := VALIDATION_RE.search(line):
-                    validations.append(Validation(i + 1, parse_ts(line), int(m["bad"]), int(m["total"]), m["path"]))
+                    v = Validation(i + 1, parse_ts(line), int(m["bad"]), int(m["total"]), m["path"])
+                    validations.append(v)
+                    pending.append(v)
                     hit = True
                 if hit:
                     marks.add(min(done * BAR_WIDTH // total, BAR_WIDTH - 1))
                     continue
+            if "full scan in" in line and (m := FULL_SCAN_RE.search(line)):
+                failures += workshop_failures(m["root"], pending)
+                pending = []
             if "AppID" in line and (m := QUEUE_RE.search(line)):
                 queues.append((i, m["app"]))
             if i % 1000 == 0:
                 progress("Scanning log", done, total, marks)
 
+    failures.sort(key=lambda f: f.line_no)
     found = len(failures) + len(validations)
     summary = color(f"{found} corruption entries", C.RED) if found else color("clean", C.GREEN)
     progress("Scanning log", total, total, marks, summary, final=True)
     return LogData(failures, validations, queues)
+
+
+def workshop_failures(root: str, pending: list[Validation]) -> list[Failure]:
+    """Workshop (mod) updates never log a 'Failed updating depot' line with a full
+    path. Their corrupt files only show up as relative Validation lines followed by
+    'full scan in "<steamapps>/workshop/content/<appid>"'. Join the two."""
+    m = WORKSHOP_RE.search(root.rstrip("\\/"))
+    if not m:
+        return []
+    out = []
+    for v in pending:
+        rel = v.path.replace("\\", "/")
+        item = rel.split("/", 1)[0]
+        full = str(Path(root) / rel)
+        out.append(Failure(v.line_no, v.ts, m["app"], "workshop", item, full, item=item))
+    return out
 
 
 def count_loops(data: LogData, target: Failure) -> tuple[list[Failure], str]:
@@ -443,8 +469,9 @@ def split_steam_path(file_path: str) -> tuple[Path | None, str | None]:
     parts = Path(file_path).parts
     lower = [p.lower() for p in parts]
     for i in range(len(lower) - 2):
-        if lower[i] == "steamapps" and lower[i + 1] == "common":
-            return Path(*parts[: i + 1]), parts[i + 2]
+        if lower[i] == "steamapps" and lower[i + 1] in ("common", "workshop"):
+            folder = parts[i + 2] if lower[i + 1] == "common" else None
+            return Path(*parts[: i + 1]), folder
     return None, None
 
 
@@ -487,6 +514,11 @@ def fmt_size(n: int) -> str:
     return f"{size:.1f} TB"
 
 
+def label(e: Entry) -> str:
+    """Game name, plus the mod id for Workshop files."""
+    return f"{e.name} (mod {e.latest.item})" if e.latest.item else e.name
+
+
 def disk_text(e: Entry) -> str:
     if e.status == "ok" and e.size is not None:
         return fmt_size(e.size)
@@ -501,6 +533,8 @@ def show_latest(data: LogData, e: Entry) -> None:
     f = e.latest
     header("Latest corruption", C.RED)
     row("Game", color(e.name, C.BOLD) + color(f"  (AppID {f.app})", C.DIM))
+    if f.item:
+        row("Workshop mod", color(f.item, C.BOLD) + color(f"  steamcommunity.com/sharedfiles/filedetails/?id={f.item}", C.DIM))
     row("File", color(e.path.name, C.BOLD))
     row("Folder", shorten(str(e.path.parent), 60))
     row("Last failed", ago(f.ts) + color(f"  ({f.ts:%Y-%m-%d %H:%M})" if f.ts else "", C.DIM))
@@ -518,7 +552,8 @@ def show_latest(data: LogData, e: Entry) -> None:
         pct = v.bad / v.total * 100 if v.total else 0
         row("Unreadable", f"{v.bad}/{v.total} chunks ({pct:.0f}%)")
     row("On disk", disk_text(e))
-    row("Depot / chunk", color(f"{f.depot} / {f.chunk[:12]}…", C.DIM))
+    if not f.item:
+        row("Depot / chunk", color(f"{f.depot} / {f.chunk[:12]}…", C.DIM))
 
 
 def show_others(others: list[Entry]) -> None:
@@ -528,7 +563,7 @@ def show_others(others: list[Entry]) -> None:
         num = color(f"[{e.num}]", C.BOLD, C.CYAN)
         loops = color(f"{plural(len(e.loops), 'loop'):>9}", C.DIM)
         state = "" if e.status == "ok" else "  " + color("missing" if e.status == "missing" else "unreadable", C.YELLOW)
-        print(f"  {num:<4} {shorten(e.name, 18):<18}  {shorten(e.path.name, 26):<26}  {ago(e.latest.ts):>12}  {loops}{state}")
+        print(f"  {num:<4} {shorten(label(e), 18):<18}  {shorten(e.path.name, 26):<26}  {ago(e.latest.ts):>12}  {loops}{state}")
 
 
 # ── Fixing ─────────────────────────────────────────────────────────
@@ -551,15 +586,15 @@ def delete_file(e: Entry) -> str:
     path = e.path
     resolved = path.resolve()
     if os.path.normcase(str(resolved)) != os.path.normcase(str(path)):
-        print(color(f"  ✖ {e.name}: real path differs from the logged path (link?). Skipped.", C.RED))
+        print(color(f"  ✖ {label(e)}: real path differs from the logged path (link?). Skipped.", C.RED))
         print(color(f"      Logged:   {path}\n      Resolved: {resolved}", C.DIM))
         return f"REFUSED (path differs) {path}"
     try:
         resolved.unlink()
     except OSError as err:
-        print(color(f"  ✖ {e.name}: could not delete — {err}", C.RED))
+        print(color(f"  ✖ {label(e)}: could not delete — {err}", C.RED))
         return f"FAILED ({err}) {path}"
-    print(color(f"  ✔ {e.name}: deleted {path.name}", C.GREEN))
+    print(color(f"  ✔ {label(e)}: deleted {path.name}", C.GREEN))
     return f"DELETED {resolved}"
 
 
@@ -575,7 +610,7 @@ def offer_fix(entries: list[Entry], shown: list[Entry]) -> list[str]:
         return ["nothing to delete"]
 
     for e in deletable.values():
-        print(f"  {color(f'[{e.num}]', C.BOLD, C.CYAN)} {color(e.name, C.BOLD)}: {shorten(e.path.name, 44)}")
+        print(f"  {color(f'[{e.num}]', C.BOLD, C.CYAN)} {color(label(e), C.BOLD)}: {shorten(e.path.name, 44)}")
     print()
     if len(deletable) > 1:
         example = f"e.g. {' '.join(str(n) for n in list(deletable)[:2])}"
@@ -597,7 +632,7 @@ def offer_fix(entries: list[Entry], shown: list[Entry]) -> list[str]:
     print()
     print(color(f"  About to delete {plural(len(picks), 'file')}:", C.BOLD))
     for e in picks:
-        print(f"    {color(e.name, C.BOLD)}  {color(f'({fmt_size(e.size or 0)})', C.DIM)}")
+        print(f"    {color(label(e), C.BOLD)}  {color(f'({fmt_size(e.size or 0)})', C.DIM)}")
         print(color(f"      {e.path}", C.DIM))
     print()
     while True:
@@ -612,8 +647,12 @@ def offer_fix(entries: list[Entry], shown: list[Entry]) -> list[str]:
     results = [delete_file(e) for e in picks]
     if any(r.startswith("DELETED") for r in results):
         print()
-        print("  Next: in Steam, right-click the game → Properties → Installed Files →")
-        print("  'Verify integrity of game files', or just restart the update.")
+        if any(e.latest.item for e in picks):
+            print("  Next: restart the game's update in Steam (Downloads page) so it")
+            print("  re-downloads the mod. Unsubscribing and resubscribing also works.")
+        if any(not e.latest.item for e in picks):
+            print("  Next: in Steam, right-click the game → Properties → Installed Files →")
+            print("  'Verify integrity of game files', or just restart the update.")
     return results
 
 
@@ -623,7 +662,7 @@ def write_report(log_path: Path, entries: list[Entry], actions: list[str]) -> Pa
     lines = [f"[{now}] Steam Download Doctor", f"  Source log: {log_path}"]
     for e in entries[: OTHER_FILES_MAX + 1]:
         lines.append(
-            f"  [{e.num}] {e.name} (AppID {e.latest.app}, depot {e.latest.depot}) | "
+            f"  [{e.num}] {label(e)} (AppID {e.latest.app}, depot {e.latest.depot}) | "
             f"{len(e.loops)} loops, {e.total_hits} total | last {e.latest.ts} | {e.status} | {e.latest.path}"
         )
     lines += [f"  Action: {a}" for a in actions]

@@ -50,6 +50,10 @@ Needs Python 3.8+ to run.
 - **Checking disk bar**: checks files on disk. A sleeping hard drive can take 10–20 s to wake up.
 - **Retry loops**: how many times in a row Steam failed on the same file, and for how long.
 - **Other corrupt files**: up to 10 older ones. `missing` means the file is already gone.
+- **Workshop mods**: Workshop updates only log a relative path (e.g. `648591060\sound.scs`).
+  The tool joins it with the scanned folder (`steamapps\workshop\content\<appid>`) and shows the
+  mod id. The broken file is the installed copy in `workshop\content`, not the partial
+  download in `workshop\downloads`.
 
 ## Fixing
 
