@@ -13,6 +13,7 @@ Usage:
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import sys
@@ -25,6 +26,7 @@ from pathlib import Path
 OTHER_FILES_MAX = 10   # max rows in the "other corrupt files" table
 BAR_WIDTH = 30
 SLOW_DISK_SECS = 2     # show a "waiting for drive" hint after this long
+IN_USE_RETRY_SECS = 5  # wait before the one retry when a file is locked by another process
 
 FAIL_RE = re.compile(
     r'AppID\s+(?P<app>\d+)\s+update canceled\s*:\s*Failed updating depot\s+(?P<depot>\d+)'
@@ -582,6 +584,11 @@ def parse_selection(text: str, valid: dict[int, Entry]) -> list[Entry] | None:
     return picks
 
 
+def file_in_use(err: OSError) -> bool:
+    """Windows sharing violation (another process has the file open), or EBUSY."""
+    return getattr(err, "winerror", None) == 32 or err.errno == errno.EBUSY
+
+
 def delete_file(e: Entry) -> str:
     path = e.path
     resolved = path.resolve()
@@ -590,10 +597,20 @@ def delete_file(e: Entry) -> str:
         print(color(f"      Logged:   {path}\n      Resolved: {resolved}", C.DIM))
         return f"REFUSED (path differs) {path}"
     try:
-        resolved.unlink()
+        try:
+            resolved.unlink()
+        except OSError as err:
+            if not file_in_use(err):
+                raise
+            print(color(f"  … {label(e)}: file is in use, retrying in {IN_USE_RETRY_SECS}s", C.YELLOW))
+            time.sleep(IN_USE_RETRY_SECS)
+            resolved.unlink()
     except OSError as err:
-        print(color(f"  ✖ {label(e)}: could not delete — {err}", C.RED))
-        return f"FAILED ({err}) {path}"
+        # str(err) repeats the path as a repr, which doubles every backslash.
+        reason = err.strerror or str(err)
+        print(color(f"  ✖ {label(e)}: could not delete — {reason}", C.RED))
+        print(color(f"      {path}", C.DIM))
+        return f"FAILED ({reason}) {path}"
     print(color(f"  ✔ {label(e)}: deleted {path.name}", C.GREEN))
     return f"DELETED {resolved}"
 
